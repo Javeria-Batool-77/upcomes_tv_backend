@@ -1,119 +1,174 @@
-# app/routes/favourites.py
 from fastapi import APIRouter, HTTPException, Body, Query
-from typing import Literal, Optional
+from typing import Literal, Optional, List
 from bson import ObjectId
-from fastapi.encoders import jsonable_encoder
+from pydantic import BaseModel
 from app.models.favourite import Favorite
-from app.db import movies_collection, series_collection, channels_collection
+from app.models.movies import Movie
+from app.models.series import Series
+from app.models.live_channels import LiveChannel
 
 router = APIRouter()
 
-async def _get_content_doc(content_id: str, content_type: str) -> Optional[dict]:
+# --- 🚀 OPTIMIZATION: LIGHTWEIGHT PROJECTION MODELS ---
+# ... (unchanged) ...
+class MovieProjection(BaseModel):
+    name: str
+    stream_icon: Optional[str] = None
+    stream_type: str = "movie"
 
-    if not ObjectId.is_valid(content_id):
+class SeriesProjection(BaseModel):
+    name: str
+    cover: Optional[str] = None # Assuming 'cover' is the poster for series
+    stream_type: str = "series"
+
+class LiveChannelProjection(BaseModel):
+    name: str
+    stream_icon: Optional[str] = None
+    stream_type: str = "live"
+# --------------------------------------------------------
+
+
+async def _get_content_details(content_id: str, content_type: str) -> Optional[dict]:
+    """
+    Get content details from the appropriate collection using Beanie projections.
+    Fetches only minimal fields (name, poster, type) for the favorite list.
+    NOTE: content_id is now expected to be the MongoDB ObjectId string.
+    """
+    try:
+        # 1. Validate that the ID is a valid MongoDB ObjectId
+        mongo_id = ObjectId(content_id)
+    except Exception:
+        print(f"DEBUG: Content ID '{content_id}' is NOT a valid ObjectId.")
         return None
 
-    oid = ObjectId(content_id)
-
+    # 2. Use the ObjectId for finding the document (Movie.id is the Beanie representation of _id)
+    # The crucial part is matching content_type to the correct collection lookup
+    
+    content = None
+    print(f"DEBUG: Attempting lookup for ID: {content_id} in Collection: {content_type}")
+    
     if content_type == "movie":
-        doc = await movies_collection.find_one({"_id": oid})
+        # .id is the Beanie field corresponding to MongoDB's _id
+        content = await Movie.find_one(Movie.id == mongo_id).project(MovieProjection)
     elif content_type == "series":
-        doc = await series_collection.find_one({"_id": oid})
-    elif content_type == "channel":
-        doc = await channels_collection.find_one({"_id": oid})
+        content = await Series.find_one(Series.id == mongo_id).project(SeriesProjection)
+    elif content_type == "live":
+        content = await LiveChannel.find_one(LiveChannel.id == mongo_id).project(LiveChannelProjection)
     else:
-        doc = None
+        print(f"DEBUG: Invalid content_type received: {content_type}")
+        return None
 
-    return doc
+    if content:
+        print("DEBUG: Content found successfully.")
+        return content.model_dump()
+    else:
+        # This is where the 404 is being triggered if the content_type is wrong.
+        print(f"DEBUG: Content NOT FOUND in the '{content_type}' collection.")
+        return None
 
 
-# Add to favorites
-@router.post("/", summary="Add to favorites")
-async def add_to_favorites(
+@router.put("/toggle", summary="Toggle Favorite Status")
+async def toggle_favorite(
     user_id: str = Body(...),
     content_id: str = Body(...),
-    content_type: Literal["movie", "series", "channel"] = Body(...),
+    content_type: Literal["movie", "series", "live"] = Body(...),
 ):
-    # Validate content exists in the corresponding collection
-    content_doc = await _get_content_doc(content_id, content_type)
-    if content_doc is None:
-        raise HTTPException(status_code=404, detail="Content not found")
+    """
+    Toggle favorite status for a content item.
+    """
+    print(f"\n--- 🐛 DEBUG TOGGLE REQUEST START ---")
+    print(f"User ID: {user_id}")
+    print(f"Received Content ID: {content_id}")
+    print(f"Received Content Type: {content_type}")
+    print(f"--------------------------------------")
+    
+    # 1. Validate content exists using the MongoDB _id
+    content_doc = await _get_content_details(content_id, content_type)
+    
+    if not content_doc:
+        print("DEBUG: Content validation FAILED. Raising 404.")
+        print(f"--- 🐛 DEBUG TOGGLE REQUEST END (404) ---\n")
+        # This will now catch both invalid ObjectIds and content that doesn't exist
+        raise HTTPException(status_code=404, detail="Content not found or Invalid Content ID")
 
-    # Prevent duplicates
-    existing = await Favorite.find_one({"user_id": user_id, "content_id": content_id})
-    if existing:
-        return {"status": "exists", "id": str(existing.id)}
-
-    # Determine image field depending on content_type
-    image_val = ""
-    if content_type == "movie" or content_type == "channel":
-        image_val = content_doc.get("stream_icon") or ""
-    elif content_type == "series":
-        image_val = content_doc.get("cover") or ""
-
-    fav = Favorite(
-        user_id=user_id,
-        content_id=content_id,
-        name=content_doc.get("name", ""),
-        image=image_val,
-        content_type=content_type,
-        is_favorite=True,
+    # 2. Check if favorite already exists using the MongoDB _id
+    existing_fav = await Favorite.find_one(
+        Favorite.user_id == user_id,
+        Favorite.content_id == content_id # <-- content_id is the MongoDB _id
     )
+    
+    status = ""
+    message = ""
+    is_favorite = False
+    favorite_id = None
 
-    await fav.insert()
-    return {"status": "added", "id": str(fav.id)}
+    if existing_fav:
+        # Delete existing favorite
+        await existing_fav.delete()
+        status = "removed"
+        message = "Content removed from favorites"
+        is_favorite = False
+    else:
+        # Create new favorite
+        fav = Favorite(
+            user_id=user_id,
+            content_id=content_id, # <-- Save the MongoDB _id
+            content_type=content_type
+        )
+        await fav.insert()
+        status = "added"
+        message = "Content added to favorites"
+        is_favorite = True
+        favorite_id = str(fav.id)
+        
+    print(f"DEBUG: Toggle successful. Status: {status}.")
+    print(f"--- 🐛 DEBUG TOGGLE REQUEST END (200) ---\n")
+    
+    return {
+        "status": status,
+        "message": message,
+        "favorite_id": favorite_id,
+        "is_favorite": is_favorite
+    }
 
 
-# Get all favorites for a user (optionally filtered by content_type)
-@router.get("/{user_id}", summary="Get favorites")
-async def get_favorites(
+@router.get("/{user_id}/content", summary="Get Favorite Content Details (Optimized)")
+async def get_favorite_content(
     user_id: str,
-    content_type: Optional[Literal["movie", "series", "channel"]] = Query(None),
+    content_type: Optional[Literal["movie", "series", "live"]] = Query(None),
 ):
+    """
+    Get detailed content information for user's favorites, optimized to fetch 
+    only name and poster for list display.
+    """
+    # Build query
     query = {"user_id": user_id}
     if content_type:
         query["content_type"] = content_type
 
+    # Get user's favorites
     favorites = await Favorite.find(query).sort(-Favorite.added_at).to_list()
-
-    result = []
+    
+    content_details = []
+    
     for fav in favorites:
-        # Use stored name/image in favorite document as source of truth,
-        # but attempt to fetch the latest content doc to override if available
-        content_doc = await _get_content_doc(fav.content_id, fav.content_type)
-        if content_doc:
-            if fav.content_type in ("movie", "channel"):
-                image = content_doc.get("stream_icon") or fav.image or ""
-            else:
-                image = content_doc.get("cover") or fav.image or ""
-            name = content_doc.get("name") or fav.name or ""
-        else:
-            # content missing from main collections (deleted or removed) -> fallback to fav fields
-            image = fav.image or ""
-            name = fav.name or ""
-
-        result.append(
-            {
+        # Get complete content details (now uses the efficient Projection)
+        # This will now use the MongoDB _id stored in fav.content_id
+        content_data = await _get_content_details(fav.content_id, fav.content_type)
+        
+        if content_data:
+            # We add back the favorite metadata here
+            content_data.update({
                 "favorite_id": str(fav.id),
                 "content_id": fav.content_id,
-                "_id": fav.content_id,
-                "name": name,
-                "image": image,
-                "type": fav.content_type,
-                "is_favorite": fav.is_favorite,
-                "added_at": fav.added_at.isoformat() if hasattr(fav, "added_at") else None,
-            }
-        )
-
-    return {"favorites": result}
-
-
-# Remove a single favorite
-@router.delete("/{favorite_id}", summary="Remove from favorites")
-async def remove_favorite(favorite_id: str):
-    fav = await Favorite.get(favorite_id)
-    if not fav:
-        raise HTTPException(status_code=404, detail="Favorite not found")
-
-    await fav.delete()
-    return {"status": "removed", "id": favorite_id}
+                "added_at": fav.added_at.isoformat(),
+                "is_favorite": True
+            })
+            content_details.append(content_data)
+    
+    return {
+        "user_id": user_id,
+        "content_type": content_type or "all",
+        "count": len(content_details),
+        "content": content_details
+    }
