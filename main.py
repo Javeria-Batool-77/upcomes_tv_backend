@@ -26,6 +26,10 @@ from app.routes import watch_history, continue_watching, search
 
 app = FastAPI(title="Upcomes TV Backend")
 
+# Mount static directory for serving images like the logo
+from fastapi.staticfiles import StaticFiles
+app.mount("/static", StaticFiles(directory="app/static"), name="static")
+
 # ---------- Startup ----------
 @app.on_event("startup")
 async def on_startup():
